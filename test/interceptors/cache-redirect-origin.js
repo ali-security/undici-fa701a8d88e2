@@ -366,6 +366,410 @@ test('cache does not store a cross-origin redirect response when a copying inter
   })
 })
 
+// `cross-origin-double-slash` redirects to `http://target//trusted/resource`:
+// the request goes to the target origin with the path `//trusted/resource`,
+// which must not be recorded as a hop to the trusted origin.
+for (const redirectType of ['same-origin', 'cross-origin', 'cross-origin-double-slash']) {
+  test(`a ${redirectType} 304 after a redirect cannot validate the original cached response`, async () => {
+    const targetValidators = []
+    let targetOrigin
+
+    const target = redirectType !== 'same-origin'
+      ? createServer((req, res) => {
+        const validator = req.headers['if-none-match']
+        targetValidators.push(validator)
+        if (validator) {
+          res.writeHead(304, { etag: '"trusted-private"' })
+        } else {
+          res.writeHead(200, { 'cache-control': 'no-store' })
+          res.write('target-response')
+        }
+        res.end()
+      })
+      : undefined
+
+    if (target) {
+      await listen(target)
+      targetOrigin = `http://127.0.0.1:${target.address().port}`
+    }
+
+    const trusted = createServer((req, res) => {
+      if (req.url === '/resource' && req.headers.authorization === 'Bearer alice') {
+        // `no-cache` forces a revalidation on every reuse while `max-age=60`
+        // keeps the entry in the store long enough to be revalidated.
+        res.writeHead(200, {
+          'cache-control': 'no-cache, must-revalidate, max-age=60',
+          etag: '"trusted-private"'
+        })
+        res.end('alice-private-response')
+        return
+      }
+
+      if (req.url === '/resource') {
+        res.writeHead(302, {
+          'cache-control': 'private, no-store',
+          location: redirectType === 'same-origin'
+            ? '/validate'
+            : redirectType === 'cross-origin'
+              ? `${targetOrigin}/validate`
+              : `${targetOrigin}//127.0.0.1:${trusted.address().port}/resource`
+        })
+        res.end()
+        return
+      }
+
+      const validator = req.headers['if-none-match']
+      targetValidators.push(validator)
+      if (validator) {
+        res.writeHead(304, { etag: '"trusted-private"' })
+      } else {
+        res.writeHead(200, { 'cache-control': 'no-store' })
+        res.write('target-response')
+      }
+      res.end()
+    })
+
+    await listen(trusted)
+    const trustedOrigin = `http://127.0.0.1:${trusted.address().port}`
+    const agent = new Agent().compose(
+      interceptors.redirect({ maxRedirections: 2 }),
+      interceptors.cache({
+        store: new cacheStores.MemoryCacheStore(),
+        type: 'shared'
+      })
+    )
+
+    try {
+      const prime = await agent.request({
+        origin: trustedOrigin,
+        path: '/resource',
+        method: 'GET',
+        headers: { authorization: 'Bearer alice' }
+      })
+      assert.equal(await prime.body.text(), 'alice-private-response')
+
+      const revalidated = await agent.request({
+        origin: trustedOrigin,
+        path: '/resource',
+        method: 'GET'
+      })
+
+      assert.equal(revalidated.statusCode, 200)
+      assert.equal(await revalidated.body.text(), 'target-response')
+      assert.deepEqual(targetValidators, ['"trusted-private"', undefined])
+    } finally {
+      await agent.close()
+      await closeServer(trusted)
+      if (target) {
+        await closeServer(target)
+      }
+    }
+  })
+}
+
+test('a mismatched strong ETag cannot validate a cached response', async () => {
+  const validators = []
+  const server = createServer((req, res) => {
+    if (req.headers.authorization === 'Bearer alice') {
+      res.writeHead(200, {
+        'cache-control': 'no-cache, must-revalidate, max-age=60',
+        etag: '"trusted-private"'
+      })
+      res.end('alice-private-response')
+      return
+    }
+
+    const validator = req.headers['if-none-match']
+    validators.push(validator)
+    if (validator) {
+      res.writeHead(304, { etag: '"mismatched"' })
+    } else {
+      res.writeHead(200, { 'cache-control': 'no-store' })
+      res.write('replacement-response')
+    }
+    res.end()
+  })
+
+  await listen(server)
+  const origin = `http://127.0.0.1:${server.address().port}`
+  const agent = new Agent().compose(interceptors.cache({
+    store: new cacheStores.MemoryCacheStore(),
+    type: 'shared'
+  }))
+
+  try {
+    const prime = await agent.request({
+      origin,
+      path: '/resource',
+      method: 'GET',
+      headers: { authorization: 'Bearer alice' }
+    })
+    assert.equal(await prime.body.text(), 'alice-private-response')
+
+    const revalidated = await agent.request({
+      origin,
+      path: '/resource',
+      method: 'GET'
+    })
+
+    assert.equal(revalidated.statusCode, 200)
+    assert.equal(await revalidated.body.text(), 'replacement-response')
+    assert.deepEqual(validators, ['"trusted-private"', undefined])
+  } finally {
+    await agent.close()
+    await closeServer(server)
+  }
+})
+
+// Without an ETag only `If-Modified-Since` is sent, so a cross-origin 304 that
+// carries no validator can only be rejected by checking where it came from.
+test('a cross-origin 304 cannot validate a Last-Modified-only cached response', async () => {
+  const lastModified = new Date(Date.now() - 60000).toUTCString()
+  const targetValidators = []
+
+  const target = createServer((req, res) => {
+    const validator = req.headers['if-modified-since']
+    targetValidators.push(validator)
+    if (validator) {
+      res.writeHead(304)
+    } else {
+      res.writeHead(200, { 'cache-control': 'no-store' })
+      res.write('target-response')
+    }
+    res.end()
+  })
+
+  await listen(target)
+  const targetOrigin = `http://127.0.0.1:${target.address().port}`
+
+  const trusted = createServer((req, res) => {
+    if (req.headers.authorization === 'Bearer alice') {
+      res.writeHead(200, {
+        'cache-control': 'no-cache, must-revalidate, max-age=60',
+        'last-modified': lastModified
+      })
+      res.end('alice-private-response')
+      return
+    }
+
+    res.writeHead(302, {
+      'cache-control': 'private, no-store',
+      location: `${targetOrigin}/validate`
+    })
+    res.end()
+  })
+
+  await listen(trusted)
+  const trustedOrigin = `http://127.0.0.1:${trusted.address().port}`
+  const agent = new Agent().compose(
+    interceptors.redirect({ maxRedirections: 2 }),
+    interceptors.cache({
+      store: new cacheStores.MemoryCacheStore(),
+      type: 'shared'
+    })
+  )
+
+  try {
+    const prime = await agent.request({
+      origin: trustedOrigin,
+      path: '/resource',
+      method: 'GET',
+      headers: { authorization: 'Bearer alice' }
+    })
+    assert.equal(await prime.body.text(), 'alice-private-response')
+
+    const revalidated = await agent.request({
+      origin: trustedOrigin,
+      path: '/resource',
+      method: 'GET'
+    })
+
+    assert.equal(revalidated.statusCode, 200)
+    assert.equal(await revalidated.body.text(), 'target-response')
+    assert.equal(targetValidators.length, 2)
+    assert.equal(typeof targetValidators[0], 'string')
+    assert.equal(targetValidators[1], undefined)
+  } finally {
+    await agent.close()
+    await closeServer(trusted)
+    await closeServer(target)
+  }
+})
+
+// A cache key path such as `//attacker/resource` is a path on the trusted
+// origin. It must not be read as the attacker's URL when the 304 is checked.
+test('a 304 from the host named by a double-slash cache key path cannot validate the cached response', async () => {
+  const attackerValidators = []
+
+  const attacker = createServer((req, res) => {
+    const validator = req.headers['if-none-match']
+    attackerValidators.push(validator)
+    if (validator) {
+      res.writeHead(304, { etag: '"trusted-private"' })
+    } else {
+      res.writeHead(200, { 'cache-control': 'no-store' })
+      res.write('attacker-response')
+    }
+    res.end()
+  })
+
+  await listen(attacker)
+  const attackerOrigin = `http://127.0.0.1:${attacker.address().port}`
+  const resourcePath = `//127.0.0.1:${attacker.address().port}/resource`
+
+  const trusted = createServer((req, res) => {
+    if (req.url === resourcePath && req.headers.authorization === 'Bearer alice') {
+      res.writeHead(200, {
+        'cache-control': 'no-cache, must-revalidate, max-age=60',
+        etag: '"trusted-private"'
+      })
+      res.end('alice-private-response')
+      return
+    }
+
+    res.writeHead(302, {
+      'cache-control': 'private, no-store',
+      location: `${attackerOrigin}/resource`
+    })
+    res.end()
+  })
+
+  await listen(trusted)
+  const trustedOrigin = `http://127.0.0.1:${trusted.address().port}`
+  const agent = new Agent().compose(
+    interceptors.redirect({ maxRedirections: 2 }),
+    interceptors.cache({
+      store: new cacheStores.MemoryCacheStore(),
+      type: 'shared'
+    })
+  )
+
+  try {
+    const prime = await agent.request({
+      origin: trustedOrigin,
+      path: resourcePath,
+      method: 'GET',
+      headers: { authorization: 'Bearer alice' }
+    })
+    assert.equal(await prime.body.text(), 'alice-private-response')
+
+    const revalidated = await agent.request({
+      origin: trustedOrigin,
+      path: resourcePath,
+      method: 'GET'
+    })
+
+    assert.equal(revalidated.statusCode, 200)
+    assert.equal(await revalidated.body.text(), 'attacker-response')
+    assert.deepEqual(attackerValidators, ['"trusted-private"', undefined])
+  } finally {
+    await agent.close()
+    await closeServer(trusted)
+    await closeServer(attacker)
+  }
+})
+
+test('a 304 that adds a Vary header cannot validate a cached response', async () => {
+  const validators = []
+  const server = createServer((req, res) => {
+    const validator = req.headers['if-none-match']
+    validators.push(validator)
+    if (validator) {
+      res.writeHead(304, { etag: '"shared"', vary: 'authorization' })
+      res.end()
+      return
+    }
+
+    if (req.headers.authorization === 'Bearer alice') {
+      res.writeHead(200, {
+        'cache-control': 'no-cache, must-revalidate, max-age=60',
+        etag: '"shared"'
+      })
+      res.end('alice-private-response')
+      return
+    }
+
+    res.writeHead(200, { 'cache-control': 'no-store' })
+    res.end(`response-for-${req.headers.authorization}`)
+  })
+
+  await listen(server)
+  const origin = `http://127.0.0.1:${server.address().port}`
+  const agent = new Agent().compose(interceptors.cache({
+    store: new cacheStores.MemoryCacheStore(),
+    type: 'shared'
+  }))
+
+  try {
+    const prime = await agent.request({
+      origin,
+      path: '/resource',
+      method: 'GET',
+      headers: { authorization: 'Bearer alice' }
+    })
+    assert.equal(await prime.body.text(), 'alice-private-response')
+
+    const revalidated = await agent.request({
+      origin,
+      path: '/resource',
+      method: 'GET',
+      headers: { authorization: 'Bearer bob' }
+    })
+
+    assert.equal(revalidated.statusCode, 200)
+    assert.equal(await revalidated.body.text(), 'response-for-Bearer bob')
+    assert.deepEqual(validators, [undefined, '"shared"', undefined])
+  } finally {
+    await agent.close()
+    await closeServer(server)
+  }
+})
+
+test('a matching 304 from the cached URL still validates the cached response', async () => {
+  const validators = []
+  let fullResponses = 0
+  const server = createServer((req, res) => {
+    const validator = req.headers['if-none-match']
+    if (validator) {
+      validators.push(validator)
+      res.writeHead(304, { etag: 'W/"v1"' })
+      res.end()
+      return
+    }
+
+    fullResponses++
+    res.writeHead(200, {
+      'cache-control': 'public, no-cache, max-age=60',
+      etag: '"v1"'
+    })
+    res.end('cached-response')
+  })
+
+  await listen(server)
+  const origin = `http://127.0.0.1:${server.address().port}`
+  const agent = new Agent().compose(
+    interceptors.redirect({ maxRedirections: 2 }),
+    interceptors.cache({
+      store: new cacheStores.MemoryCacheStore(),
+      type: 'shared'
+    })
+  )
+
+  try {
+    const first = await agent.request({ origin, path: '/resource', method: 'GET' })
+    assert.equal(await first.body.text(), 'cached-response')
+
+    const second = await agent.request({ origin, path: '/resource', method: 'GET' })
+    assert.equal(second.statusCode, 200)
+    assert.equal(await second.body.text(), 'cached-response')
+    assert.equal(fullResponses, 1)
+    assert.deepEqual(validators, ['"v1"'])
+  } finally {
+    await agent.close()
+    await closeServer(server)
+  }
+})
+
 // Deduplicated requests that join an in-flight request before it starts receive
 // the response through a separate replay path. That path must still carry the
 // redirect history, otherwise a joined request caches a cross-origin redirect
